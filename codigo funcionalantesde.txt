@@ -1,0 +1,167 @@
+este solo tiene un loop que se repite despues de las 5:30
+
+#include <ESP8266WiFi.h>
+#include <WiFiManager.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <WiFiUdp.h>
+#include <NTPClient.h>
+#include <DHT.h>
+
+// ==========================================
+// CONFIGURACIÓN MQTT Y RED
+// ==========================================
+const char* mqtt_server = "8669a236a2234c44aacf31ace0907abd.s1.eu.hivemq.cloud";
+const int mqtt_port = 8883;
+const char* mqtt_user = "control-fincaIot";
+const char* mqtt_pass = "Pasocananeo15*";
+
+WiFiClientSecure espClient;
+PubSubClient client(espClient);
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", -18000); // UTC-5
+DHT dht(D7, DHT11);
+
+// ==========================================
+// PINES Y VARIABLES
+// ==========================================
+#define R1 D1 
+#define R2 D2 
+#define R3 D5 
+#define R4 D6 
+
+bool r1, r2, r3, r4;
+unsigned long t1_manual = 0; 
+unsigned long t2 = 0, t3 = 0, t4 = 0;
+unsigned long lastSensor = 0;
+
+void sendStatus() {
+  client.publish("finca/0648/estado/rele1", r1 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele2", r2 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele3", r3 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele4", r4 ? "ON" : "OFF");
+  Serial.println(">>> Estados sincronizados con la App");
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  String t = String(topic);
+
+  Serial.printf("\n[MQTT] Tópico: %s | Mensaje: %s\n", t.c_str(), msg.c_str());
+
+  if (t == "finca/0648/cmd/status") {
+    sendStatus();
+    return;
+  }
+
+  if (t == "finca/0648/cmd/rele1") {
+    r1 = (msg == "ON");
+    t1_manual = millis(); 
+    if (t1_manual == 0) t1_manual = 1; // Evita el valor 0 de inicio
+    Serial.println("R1: Cambio manual detectado. Bypass de 5 min activo.");
+  } 
+  else if (t == "finca/0648/cmd/rele2") {
+    r2 = (msg == "ON");
+    t2 = r2 ? millis() : 0;
+  }
+  else if (t == "finca/0648/cmd/rele3") {
+    r3 = (msg == "ON");
+    t3 = r3 ? millis() : 0;
+  }
+  else if (t == "finca/0648/cmd/rele4") {
+    r4 = (msg == "ON");
+    t4 = r4 ? millis() : 0;
+  }
+
+  digitalWrite(R1, r1 ? LOW : HIGH);
+  digitalWrite(R2, r2 ? LOW : HIGH);
+  digitalWrite(R3, r3 ? LOW : HIGH);
+  digitalWrite(R4, r4 ? LOW : HIGH);
+  sendStatus();
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Configuración de pines (Apagado inicial)
+  pinMode(R1, OUTPUT); digitalWrite(R1, HIGH);
+  pinMode(R2, OUTPUT); digitalWrite(R2, HIGH);
+  pinMode(R3, OUTPUT); digitalWrite(R3, HIGH);
+  pinMode(R4, OUTPUT); digitalWrite(R4, HIGH);
+
+  Serial.println("\n\n--- INICIO SISTEMA CONTROL FINCA ---");
+  
+  WiFiManager wm;
+  Serial.println("[WIFI] Intentando conectar...");
+  if (!wm.autoConnect("FINCA_CONFIG_AP")) {
+    Serial.println("[ERROR] No se pudo conectar. Reiniciando...");
+    delay(3000);
+    ESP.restart();
+  }
+  Serial.print("[WIFI] Conectado exitosamente. IP: ");
+  Serial.println(WiFi.localIP());
+
+  espClient.setInsecure();
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+  
+  timeClient.begin();
+  dht.begin();
+}
+
+void loop() {
+  // --- MANTENIMIENTO DE CONEXIÓN MQTT ---
+  if (!client.connected()) {
+    Serial.print("[MQTT] Conectando a HiveMQ...");
+    if (client.connect("ESP_FINCA_0648", mqtt_user, mqtt_pass)) {
+      Serial.println(" CONECTADO");
+      client.subscribe("finca/0648/cmd/#");
+      sendStatus();
+    } else {
+      Serial.printf(" FALLÓ (Código: %d). Reintento en 5s...\n", client.state());
+      delay(5000);
+      return;
+    }
+  }
+  client.loop();
+  timeClient.update();
+
+  unsigned long now = millis();
+  int h = timeClient.getHours();
+  int m = timeClient.getMinutes();
+
+  // --- LÓGICA R1: CÁLCULO DE MINUTOS TOTALES ---
+  // Convertimos todo a "minutos del día" para facilitar la comparación
+  int minutosActuales = (h * 60) + m;
+  int inicioRef = (18 * 60) + 30; // 18:30 = 1110 minutos
+  int finRef = (5 * 60) + 30;    // 05:30 = 330 minutos
+
+  // Condición de horario (Entre las 18:30 y las 23:59 O entre las 00:00 y las 05:30)
+  bool enHorario = (minutosActuales >= inicioRef || minutosActuales < finRef);
+  
+  // Solo aplicamos el horario si NO estamos en los 5 minutos de bypass manual
+  if (t1_manual == 0 || (now - t1_manual > 300000)) {
+    if (r1 != enHorario) {
+      r1 = enHorario;
+      digitalWrite(R1, r1 ? LOW : HIGH);
+      Serial.printf("[AUTO] R1 actualizado por horario: %02d:%02d -> %s\n", h, m, r1 ? "ON" : "OFF");
+      sendStatus();
+      t1_manual = 0; // Reset del bypass
+    }
+  }
+
+  // --- LÓGICA TEMPORIZADORES (R2, R3, R4) ---
+  if (r2 && (now - t2 > 600000)) { r2 = false; digitalWrite(R2, HIGH); Serial.println("[AUTO] R2 OFF (10m)"); sendStatus(); }
+  if (r3 && (now - t3 > 20000))  { r3 = false; digitalWrite(R3, HIGH); Serial.println("[AUTO] R3 OFF (20s)"); sendStatus(); }
+  if (r4 && (now - t4 > 120000)) { r4 = false; digitalWrite(R4, HIGH); Serial.println("[AUTO] R4 OFF (2m)"); sendStatus(); }
+
+  // --- ENVÍO DE SENSORES ---
+  if (now - lastSensor > 30000) {
+    client.publish("finca/0648/temperatura", String(dht.readTemperature()).c_str());
+    client.publish("finca/0648/humedad", String(dht.readHumidity()).c_str());
+    lastSensor = now;
+    // Mostrar hora en terminal para verificar sincronización
+    Serial.printf("[INFO] Hora Actual: %02d:%02d | R1: %s | WiFi: %d dBm\n", h, m, r1 ? "ON" : "OFF", WiFi.RSSI());
+  }
+}

@@ -6,556 +6,181 @@
 #include <NTPClient.h>
 #include <DHT.h>
 
-// ======================================================
-// 🔧 CONFIGURACIÓN MQTT
-// ======================================================
+// ==========================================
+// CONFIGURACIÓN MQTT Y RED
+// ==========================================
 const char* mqtt_server = "8669a236a2234c44aacf31ace0907abd.s1.eu.hivemq.cloud";
 const int mqtt_port = 8883;
-
 const char* mqtt_user = "control-fincaIot";
 const char* mqtt_pass = "Pasocananeo15*";
 
-const char* DEVICE_ID = "0648";
-
-// ======================================================
-// 📡 OBJETOS
-// ======================================================
 WiFiClientSecure espClient;
 PubSubClient client(espClient);
-
-WiFiManager wm;
-
 WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org", -18000); 
+DHT dht(D7, DHT11);
 
-NTPClient timeClient(
-  ntpUDP,
-  "pool.ntp.org",
-  -18000
-);
+// ==========================================
+// PINES Y VARIABLES
+// ==========================================
 
-// ======================================================
-// 🌡 SENSOR DHT22
-// ======================================================
-#define DHTPIN D7
-#define DHTTYPE DHT11
+#define BOTON_SOS D3
+unsigned long t_sos = 0;
+unsigned long t_ultimo_envio = 0;
+bool sos_activo = false;
+int envios_realizados = 0; // Contador para las 3 veces
 
-DHT dht(DHTPIN, DHTTYPE);
 
-// ======================================================
-// 🔌 PINES RELÉS
-// ======================================================
-#define R1 D1
-#define R2 D2
-#define R3 D5
-#define R4 D6
+#define R1 D1 
+#define R2 D2 
+#define R3 D5 
+#define R4 D6 
 
-// ======================================================
-// 💡 LEDS
-// ======================================================
-#define LED_STATUS D0
-#define LED_SOS D8
-
-// ======================================================
-// 🧠 ESTADOS RELÉS
-// ======================================================
-bool r1 = false;
-bool r2 = false;
-bool r3 = false;
-bool r4 = false;
-
-// ======================================================
-// 🧠 ÚLTIMO ESTADO PUBLICADO
-// EVITA SPAM MQTT
-// ======================================================
-bool lastR1 = false;
-bool lastR2 = false;
-bool lastR3 = false;
-bool lastR4 = false;
-
-// ======================================================
-// ⏱ TEMPORIZADORES
-// ======================================================
-unsigned long t2 = 0;
-unsigned long t3 = 0;
-unsigned long t4 = 0;
-
-// ======================================================
-// 🕒 CONTROL MANUAL RELE1
-// ======================================================
-bool manualR1 = false;
-
-unsigned long tManualR1 = 0;
-
-// ======================================================
-// ⏱ SISTEMA
-// ======================================================
+bool r1, r2, r3, r4;
+unsigned long t1_manual = 0; 
+unsigned long t2 = 0, t3 = 0, t4 = 0;
 unsigned long lastSensor = 0;
-unsigned long lastReconnect = 0;
 
-// ======================================================
-// ⚙️ APLICAR ESTADO A RELÉS
-// LÓGICA INVERSA:
-// LOW = ON
-// HIGH = OFF
-// ======================================================
-void applyRelays() {
+// VARIABLE CLAVE PARA CORREGIR TU ERROR:
+bool r1_ya_actualizado = false; 
+
+void sendStatus() {
+  client.publish("finca/0648/estado/rele1", r1 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele2", r2 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele3", r3 ? "ON" : "OFF");
+  client.publish("finca/0648/estado/rele4", r4 ? "ON" : "OFF");
+  Serial.println(">>> Estados sincronizados con la App");
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  String t = String(topic);
+
+  Serial.printf("\n[MQTT] Tópico: %s | Mensaje: %s\n", t.c_str(), msg.c_str());
+
+  if (t == "finca/0648/cmd/status") {
+    sendStatus();
+    return;
+  }
+
+  if (t == "finca/0648/cmd/rele1") {
+    r1 = (msg == "ON");
+    t1_manual = millis(); 
+    if (t1_manual == 0) t1_manual = 1; 
+    r1_ya_actualizado = false; // Permitimos que el horario vuelva a actuar tras el bypass
+  } 
+  else if (t == "finca/0648/cmd/rele2") { r2 = (msg == "ON"); t2 = r2 ? millis() : 0; }
+  else if (t == "finca/0648/cmd/rele3") { r3 = (msg == "ON"); t3 = r3 ? millis() : 0; }
+  else if (t == "finca/0648/cmd/rele4") { r4 = (msg == "ON"); t4 = r4 ? millis() : 0; }
 
   digitalWrite(R1, r1 ? LOW : HIGH);
   digitalWrite(R2, r2 ? LOW : HIGH);
   digitalWrite(R3, r3 ? LOW : HIGH);
   digitalWrite(R4, r4 ? LOW : HIGH);
+  sendStatus();
 }
 
-// ======================================================
-// 📤 PUBLICAR ESTADOS SOLO SI CAMBIAN
-// ======================================================
-void publishState() {
-
-  // ==================================================
-  // RELE 1
-  // ==================================================
-  if (r1 != lastR1) {
-
-    client.publish(
-      "finca/0648/estado/rele1",
-      r1 ? "ON":"OFF",
-      true
-    );
-
-    lastR1 = r1;
-
-    Serial.println(
-      "R1 -> " +
-      String(r1 ? "ON":"OFF")
-    );
-  }
-
-  // ==================================================
-  // RELE 2
-  // ==================================================
-  if (r2 != lastR2) {
-
-    client.publish(
-      "finca/0648/estado/rele2",
-      r2 ? "ON":"OFF",
-      true
-    );
-
-    lastR2 = r2;
-
-    Serial.println(
-      "R2 -> " +
-      String(r2 ? "ON":"OFF")
-    );
-  }
-
-  // ==================================================
-  // RELE 3
-  // ==================================================
-  if (r3 != lastR3) {
-
-    client.publish(
-      "finca/0648/estado/rele3",
-      r3 ? "ON":"OFF",
-      true
-    );
-
-    lastR3 = r3;
-
-    Serial.println(
-      "R3 -> " +
-      String(r3 ? "ON":"OFF")
-    );
-  }
-
-  // ==================================================
-  // RELE 4
-  // ==================================================
-  if (r4 != lastR4) {
-
-    client.publish(
-      "finca/0648/estado/rele4",
-      r4 ? "ON":"OFF",
-      true
-    );
-
-    lastR4 = r4;
-
-    Serial.println(
-      "R4 -> " +
-      String(r4 ? "ON":"OFF")
-    );
-  }
-}
-
-// ======================================================
-// 📥 CALLBACK MQTT
-// ======================================================
-void callback(
-  char* topic,
-  byte* payload,
-  unsigned int length
-) {
-
-  String t = String(topic);
-
-  // ==================================================
-  // IGNORAR TOPICS ESTADO
-  // ==================================================
-  if (t.indexOf("/estado/") != -1) return;
-
-  // ==================================================
-  // PAYLOAD A STRING
-  // ==================================================
-  String msg;
-
-  for (unsigned int i = 0; i < length; i++) {
-    msg += (char)payload[i];
-  }
-
-  msg.trim();
-
-  Serial.println(
-    "CMD -> " + t + " : " + msg
-  );
-
-  digitalWrite(LED_STATUS, HIGH);
-
-  // ==================================================
-  // RELE 1
-  // ==================================================
-  if (t == "finca/0648/cmd/rele1") {
-
-    r1 = (msg == "ON");
-
-    manualR1 = true;
-
-    tManualR1 = millis();
-
-    publishState();
-  }
-
-  // ==================================================
-  // RELE 2
-  // ON = inicia temporizador
-  // OFF = apaga inmediato
-  // ==================================================
-  if (t == "finca/0648/cmd/rele2") {
-
-    if (msg == "ON") {
-
-      r2 = true;
-
-      t2 = millis();
-    }
-
-    if (msg == "OFF") {
-
-      r2 = false;
-    }
-
-    publishState();
-  }
-
-  // ==================================================
-  // RELE 3
-  // ==================================================
-  if (t == "finca/0648/cmd/rele3") {
-
-    if (msg == "ON") {
-
-      r3 = true;
-
-      t3 = millis();
-    }
-
-    if (msg == "OFF") {
-
-      r3 = false;
-    }
-
-    publishState();
-  }
-
-  // ==================================================
-  // RELE 4
-  // ==================================================
-  if (t == "finca/0648/cmd/rele4") {
-
-    if (msg == "ON") {
-
-      r4 = true;
-
-      t4 = millis();
-    }
-
-    if (msg == "OFF") {
-
-      r4 = false;
-    }
-
-    publishState();
-  }
-
-  // ==================================================
-  // SOS
-  // ==================================================
-  if (t == "finca/0648/cmd/sos") {
-
-    digitalWrite(LED_SOS, HIGH);
-
-    client.publish(
-      "finca/0648/log",
-      "SOS ACTIVADO",
-      true
-    );
-  }
-
-  applyRelays();
-
-  digitalWrite(LED_STATUS, LOW);
-}
-
-// ======================================================
-// 🔄 RECONEXIÓN MQTT
-// ======================================================
-void reconnect() {
-
-  if (
-    !client.connected() &&
-    millis() - lastReconnect > 5000
-  ) {
-
-    lastReconnect = millis();
-
-    Serial.println("MQTT reconectando...");
-
-    if (
-      client.connect(
-        "FINCA_ESP",
-        mqtt_user,
-        mqtt_pass
-      )
-    ) {
-
-      Serial.println("MQTT OK");
-
-      client.subscribe(
-        "finca/0648/cmd/#"
-      );
-
-      publishState();
-    }
-  }
-}
-
-// ======================================================
-// ⚙️ SETUP
-// ======================================================
 void setup() {
-
   Serial.begin(115200);
+  pinMode(R1, OUTPUT); digitalWrite(R1, HIGH);
+  pinMode(R2, OUTPUT); digitalWrite(R2, HIGH);
+  pinMode(R3, OUTPUT); digitalWrite(R3, HIGH);
+  pinMode(R4, OUTPUT); digitalWrite(R4, HIGH);
 
-  pinMode(R1, OUTPUT);
-  pinMode(R2, OUTPUT);
-  pinMode(R3, OUTPUT);
-  pinMode(R4, OUTPUT);
+  pinMode(BOTON_SOS, INPUT_PULLUP); // El pin estará en HIGH y bajará a LOW al oprimir
 
-  pinMode(LED_STATUS, OUTPUT);
-  pinMode(LED_SOS, OUTPUT);
+  WiFiManager wm;
+  wm.autoConnect("FINCA_CONFIG_AP");
 
-  // ==================================================
-  // ARRANQUE SEGURO
-  // ==================================================
-  digitalWrite(R1, HIGH);
-  digitalWrite(R2, HIGH);
-  digitalWrite(R3, HIGH);
-  digitalWrite(R4, HIGH);
-
-  delay(2000);
-
-  // ==================================================
-  // WIFI
-  // ==================================================
-  wm.autoConnect("FINCA_SETUP");
-
-  // ==================================================
-  // MQTT TLS
-  // ==================================================
   espClient.setInsecure();
-
-  client.setServer(
-    mqtt_server,
-    mqtt_port
-  );
-
+  client.setServer(mqtt_server, mqtt_port);
   client.setCallback(callback);
-
-  // ==================================================
-  // NTP
-  // ==================================================
   timeClient.begin();
-
-  // ==================================================
-  // SENSOR
-  // ==================================================
   dht.begin();
 }
 
-// ======================================================
-// 🔁 LOOP PRINCIPAL
-// ======================================================
 void loop() {
-
-  // ==================================================
-  // WIFI WATCHDOG
-  // ==================================================
-  if (WiFi.status() != WL_CONNECTED) {
-
-    wm.autoConnect("FINCA_SETUP");
+  if (!client.connected()) {
+    if (client.connect("ESP_FINCA_0648", mqtt_user, mqtt_pass)) {
+      client.subscribe("finca/0648/cmd/#");
+      sendStatus();
+    } else {
+      delay(5000);
+      return;
+    }
   }
-
-  // ==================================================
-  // MQTT
-  // ==================================================
-  reconnect();
-
   client.loop();
-
-  // ==================================================
-  // ACTUALIZAR HORA
-  // ==================================================
   timeClient.update();
 
+  unsigned long now = millis();
   int h = timeClient.getHours();
-
   int m = timeClient.getMinutes();
 
-  bool stateChanged = false;
+  // --- LÓGICA R1: CORRECCIÓN DE ENVÍO CONSTANTE ---
+  int minutosActuales = (h * 60) + m;
+  int inicioRef = (18 * 60) + 30; // 18:30 aqui puedo cambiar el horario de encendido
+  int finRef = (5* 60) + 30;    // 05:30, aqui cambio el horario de apagado
 
-  // ==================================================
-  // RELE1 AUTOMÁTICO
-  // 18:30 -> 5:30
-  // ==================================================
-  bool autoR1 = false;
-
-  if (
-    h > 18 ||
-    (h == 18 && m >= 30) ||
-    h < 5 ||
-    (h == 5 && m < 30)
-  ) {
-
-    autoR1 = true;
-  }
-
-  // ==================================================
-  // MODO MANUAL 1 HORA
-  // ==================================================
-  if (
-    manualR1 &&
-    millis() - tManualR1 < 3600000
-  ) {
-
-    // mantener manual
-
-  } else {
-
-    manualR1 = false;
-
-    if (r1 != autoR1) {
-
-      r1 = autoR1;
-
-      stateChanged = true;
+  bool enHorario = (minutosActuales >= inicioRef || minutosActuales < finRef);
+  
+  // Verificamos el bypass manual
+  if (t1_manual == 0 || (now - t1_manual > 300000)) {
+    // Si el estado actual es diferente al que debería ser por horario
+    if (r1 != enHorario) {
+      r1 = enHorario;
+      digitalWrite(R1, r1 ? LOW : HIGH);
+      
+      // SOLO enviamos por MQTT cuando hay un cambio real de estado
+      client.publish("finca/0648/estado/rele1", r1 ? "ON" : "OFF");
+      Serial.printf("[AUTO] R1 cambiado a %s por horario.\n", r1 ? "ON" : "OFF");
+      
+      t1_manual = 0; 
     }
   }
 
-  // ==================================================
-  // RELE2 -> 10 MIN
-  // ==================================================
-  if (
-    r2 &&
-    millis() - t2 > 600000
-  ) {
+  // --- LÓGICA TEMPORIZADORES R2, R3, R4 (Sin cambios) ---
+  if (r2 && (now - t2 > 600000)) { r2 = false; digitalWrite(R2, HIGH); client.publish("finca/0648/estado/rele2", "OFF"); t2 = 0; }
+  if (r3 && (now - t3 > 20000))  { r3 = false; digitalWrite(R3, HIGH); client.publish("finca/0648/estado/rele3", "OFF"); t3 = 0; }
+  if (r4 && (now - t4 > 120000)) { r4 = false; digitalWrite(R4, HIGH); client.publish("finca/0648/estado/rele4", "OFF"); t4 = 0; }
 
-    r2 = false;
-
-    stateChanged = true;
+  // --- ENVÍO DE SENSORES (Cada 30 seg) ---
+  if (now - lastSensor > 30000) {
+    client.publish("finca/0648/temperatura", String(dht.readTemperature()).c_str());
+    client.publish("finca/0648/humedad", String(dht.readHumidity()).c_str());
+    lastSensor = now;
   }
 
-  // ==================================================
-  // RELE3 -> 20 SEG
-  // ==================================================
-  if (
-    r3 &&
-    millis() - t3 > 20000
-  ) {
 
-    r3 = false;
+  // --- SISTEMA SOS (Independiente) ---
 
-    stateChanged = true;
+// --- SISTEMA SOS: ENVÍO TRIPLE ---
+
+// 1. Detectar pulsación inicial
+if (digitalRead(BOTON_SOS) == LOW && !sos_activo) {
+  sos_activo = true;
+  t_sos = millis();          // Inicio del minuto de alerta
+  t_ultimo_envio = millis(); // Tiempo para el primer envío inmediato
+  envios_realizados = 0;     // Reiniciamos el contador
+  Serial.println("\n[ALERTA] !!! BOTÓN SOS PRESIONADO !!!");
+}
+
+// 2. Lógica de los 3 envíos (con ráfaga cada 500ms para asegurar)
+if (sos_activo && envios_realizados < 3) {
+  if (millis() - t_ultimo_envio >= 2500) { // Espera medio segundo entre ráfagas
+    client.publish("finca/0648/alerta", "SOS_ACTIVO");
+    envios_realizados++;
+    t_ultimo_envio = millis();
+    
+    // Ver en el monitor serie
+    Serial.printf("[MQTT] Enviando alerta SOS (%d/3)...\n", envios_realizados);
   }
+}
 
-  // ==================================================
-  // RELE4 -> 5 MIN
-  // ==================================================
-  if (
-    r4 &&
-    millis() - t4 > 300000
-  ) {
-
-    r4 = false;
-
-    stateChanged = true;
-  }
-
-  // ==================================================
-  // APLICAR ESTADOS
-  // ==================================================
-  applyRelays();
-
-  // ==================================================
-  // PUBLICAR CAMBIOS
-  // ==================================================
-  if (stateChanged) {
-
-    publishState();
-  }
-
-  // ==================================================
-  // SENSOR DHT22
-  // ==================================================
-  if (
-    millis() - lastSensor > 10000
-  ) {
-
-    float temp =
-      dht.readTemperature();
-
-    float hum =
-      dht.readHumidity();
-
-    if (!isnan(temp)) {
-
-      client.publish(
-        "finca/0648/temperatura",
-        String(temp).c_str(),
-        true
-      );
-    }
-
-    if (!isnan(hum)) {
-
-      client.publish(
-        "finca/0648/humedad",
-        String(hum).c_str(),
-        true
-      );
-    }
-
-    lastSensor = millis();
-  }
-
-  yield();
+// 3. Finalizar la alerta después de 1 minuto
+if (sos_activo && (millis() - t_sos > 60000)) {
+  sos_activo = false;
+  client.publish("finca/0648/alerta", "SOS_OFF");
+  Serial.println("[INFO] Sistema SOS: Alerta finalizada en App y ESP.");
+}
 }
